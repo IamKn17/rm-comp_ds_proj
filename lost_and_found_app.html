@@ -1,0 +1,1823 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Lost & Found Portal (rm-comp)</title>
+    
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+   
+    <script type="module">
+   
+        const mockUserDatabase = {
+            'raghav': { password: 'pass123', role: 'user', uid: 'user_raghav' },
+            'karthikeya': { password: 'pass123', role: 'user', uid: 'user_karthikeya' },
+            'harshitha': { password: 'pass123', role: 'user', uid: 'user_harshitha' },
+            'admin': { password: 'adminpass', role: 'admin', uid: 'user_admin' }
+        };
+
+        // --- App State ---
+        let currentUser = null;
+        let userId = null; // Will be set from currentUser.uid
+        let currentEditingItemId = null; // For the new Edit feature
+
+        const getLostItems = () => JSON.parse(localStorage.getItem('lostItems')) || [];
+        const setLostItems = (items) => localStorage.setItem('lostItems', JSON.stringify(items));
+        
+        const getFoundItems = () => JSON.parse(localStorage.getItem('foundItems')) || [];
+        const setFoundItems = (items) => localStorage.setItem('foundItems', JSON.stringify(items));
+
+        const getContactRequests = () => JSON.parse(localStorage.getItem('contactRequests')) || [];
+        const setContactRequests = (requests) => localStorage.setItem('contactRequests', JSON.stringify(requests));
+        
+        let currentView = 'loader';
+        let currentAdminTab = 'report'; // Default admin tab
+        let cameFromView = 'userReport';
+        let currentLostItemForMatch = null; 
+
+  
+        const stopWords = new Set(["a", "an", "the", "in", "on", "is", "of", "for", "with", "it", "was", "at"]);
+
+        function extractKeywords(text) {
+            if (!text) return new Set();
+            const processed = text.toLowerCase()
+                                .replace(/[^\w\s]/g, '') // Remove punctuation
+                                .split(/\s+/); // Split into words
+            
+            const keywordSet = new Set();
+            for (const word of processed) {
+                if (word && !stopWords.has(word)) {
+                    keywordSet.add(word);
+                }
+            }
+            return keywordSet;
+        }
+
+        /**
+         * Calculates the Jaccard similarity between two sets.
+         */
+        function calculateJaccard(set1, set2) {
+            if (set1.size === 0 && set2.size === 0) return 1.0;
+            if (set1.size === 0 || set2.size === 0) return 0.0;
+
+            let intersectionCount = 0;
+            const [smallerSet, largerSet] = set1.size < set2.size ? [set1, set2] : [set2, set1];
+
+            for (const element of smallerSet) {
+                if (largerSet.has(element)) {
+                    intersectionCount++;
+                }
+            }
+
+            const unionCount = set1.size + set2.size - intersectionCount;
+            if (unionCount === 0) return 0.0;
+            
+            return intersectionCount / unionCount;
+        }
+
+       
+        function calculateMatchScore(lostItem, foundItem) {
+            const jaccardWeight = 0.6; // Text description is 60% of the score
+            const categoryWeight = 0.25; // Category match is 25%
+            const locationWeight = 0.15; // Location match is 15%
+
+            // 1. Calculate Jaccard score (text)
+            const lostTokens = extractKeywords(lostItem.description);
+            const foundTokens = extractKeywords(foundItem.description);
+            const jaccardScore = calculateJaccard(lostTokens, foundTokens);
+
+            // 2. Calculate category score
+            let categoryScore = 0.0;
+            if (lostItem.category === foundItem.category) {
+                categoryScore = 1.0;
+            } else if (lostItem.category === 'Other' || foundItem.category === 'Other') {
+                categoryScore = 0.2; // Partial credit if one is "Other"
+            }
+
+            // 3. Calculate location score
+            let locationScore = 0.0;
+            if (lostItem.location === foundItem.location) {
+                locationScore = 1.0;
+            } else if (lostItem.location === 'Other' || foundItem.location === 'Other') {
+                locationScore = 0.2; // Partial credit
+            }
+            
+            // 4. Calculate final weighted score
+            const finalScore = (jaccardScore * jaccardWeight) + 
+                               (categoryScore * categoryWeight) + 
+                               (locationScore * locationWeight);
+            
+            return finalScore;
+        }
+
+
+       
+        async function initApp() {
+            // No Firebase init. Just show the login screen.
+            document.getElementById('mainLoader').classList.add('hidden');
+            showView('login');
+        }
+
+        
+        async function handleLogin(e) {
+            e.preventDefault();
+            const username = document.getElementById('loginUsername').value;
+            const password = document.getElementById('loginPassword').value;
+            const errorEl = document.getElementById('loginError');
+
+            const user = mockUserDatabase[username];
+
+            if (user && user.password === password) {
+                // Login success
+                errorEl.classList.add('hidden');
+                currentUser = {
+                    username: username,
+                    role: user.role,
+                    uid: user.uid
+                };
+                userId = currentUser.uid;
+                
+                // Navigate to the correct dashboard
+                if (currentUser.role === 'admin') {
+                    showView('admin');
+                } else {
+                    showView('userDashboard');
+                }
+            } else {
+                // Login fail
+                console.error("Login Error: Invalid username or password.");
+                errorEl.textContent = "Invalid username or password.";
+                errorEl.classList.remove('hidden');
+            }
+        }
+        
+        /**
+         * Signs the user out.
+         */
+        async function handleSignOut() {
+            currentUser = null;
+            userId = null;
+            // No need to clear local data, it stays for next login
+            showView('login');
+        }
+
+        
+        function validatePhone(phone) {
+            const phoneDigits = phone.replace(/[\s-()]/g, ''); // Remove spaces, hyphens, parentheses
+            const phoneRegex = /^\d+$/; // Check if all remaining characters are digits
+
+            // MODIFIED: Check for exactly 10 digits
+            if (!phoneRegex.test(phoneDigits) || phoneDigits.length !== 10) {
+                showModal(
+                    "Invalid Phone Number\n\nPlease enter a valid 10-digit phone number.\nOnly numbers and the characters -() are allowed.", 
+                    true
+                );
+                return false; // Stop submission
+            }
+            return true;
+        }
+
+        
+        async function handleReportSubmit(type) {
+            const formId = type === 'lost' ? 'lostForm' : 'foundForm';
+            const form = document.getElementById(formId);
+            const buttonId = type === 'lost' ? 'lostSubmitBtn' : 'foundSubmitBtn';
+            const button = document.getElementById(buttonId);
+            const originalBtnText = button.innerHTML;
+
+            const name = form.querySelector(`[name="name"]`).value;
+            const description = form.querySelector(`[name="description"]`).value;
+            const location = form.querySelector(`[name="location"]`).value; 
+            const category = form.querySelector(`[name="category"]`).value; 
+            const phone = form.querySelector(`[name="phone"]`).value;
+
+            if (!name || !description || !location || !phone || !category) {
+                showModal("Please fill out all fields, including location and category.", true);
+                return;
+            }
+
+            // --- Phone Number Validation ---
+            if (!validatePhone(phone)) {
+                return; // Stop if phone is invalid
+            }
+
+            button.disabled = true;
+            button.innerHTML = '<span class="animate-spin h-5 w-5 border-t-2 border-b-2 border-white rounded-full inline-block"></span> Submitting...';
+
+            const itemData = {
+                id: (type === 'lost' ? 'lost_' : 'found_') + Date.now(), // Create a unique ID
+                name,
+                description,
+                location, 
+                category, 
+                phone, // Store the original phone number input
+                reportedBy: userId,
+                timestamp: new Date().toISOString(),
+            };
+                
+            if (type === 'lost') {
+                const newItem = { ...itemData, status: 'lost' }; // Add status: 'lost' only for lost items
+                let lostItems = getLostItems();
+                lostItems.push(newItem);
+                setLostItems(lostItems);
+                
+                cameFromView = 'userReport';
+                // Show matches immediately, defaulting to 5
+                showUserMatchResults(newItem, 5); 
+            } else {
+                const newItem = { ...itemData }; // Found items don't get a status
+                let foundItems = getFoundItems();
+                foundItems.push(newItem);
+                setFoundItems(foundItems);
+
+                showModal(`Your ${type} item has been reported successfully!`);
+                showView('userDashboard');
+            }
+            
+            form.reset();
+
+            button.disabled = false;
+            button.innerHTML = originalBtnText;
+        }
+
+        /**
+         * Handles saving an *edited* lost item.
+         */
+        async function handleEditSubmit(e) {
+            e.preventDefault();
+            if (!currentEditingItemId) {
+                showModal("Error: No item is selected for editing.", true);
+                return;
+            }
+
+            const form = document.getElementById('editForm');
+            const button = document.getElementById('editSubmitBtn');
+            const originalBtnText = button.innerHTML;
+
+            const name = form.querySelector(`[name="name"]`).value;
+            const description = form.querySelector(`[name="description"]`).value;
+            const location = form.querySelector(`[name="location"]`).value;
+            const category = form.querySelector(`[name="category"]`).value;
+            const phone = form.querySelector(`[name="phone"]`).value;
+
+            if (!name || !description || !location || !phone || !category) {
+                showModal("Please fill out all fields.", true);
+                return;
+            }
+
+            // --- Phone Number Validation ---
+            if (!validatePhone(phone)) {
+                return; // Stop if phone is invalid
+            }
+
+            button.disabled = true;
+            button.innerHTML = '<span class="animate-spin h-5 w-5 border-t-2 border-b-2 border-white rounded-full inline-block"></span> Saving...';
+
+            try {
+                let lostItems = getLostItems();
+                const itemIndex = lostItems.findIndex(i => i.id === currentEditingItemId);
+
+                if (itemIndex === -1) {
+                    showModal("Error: Could not find the item to update.", true);
+                    return;
+                }
+                
+                // Update the item in the array
+                lostItems[itemIndex] = {
+                    ...lostItems[itemIndex], // Keep old data like id, reportedBy, status
+                    name,
+                    description,
+                    location,
+                    category,
+                    phone,
+                    timestamp: new Date().toISOString() // Update timestamp
+                };
+                
+                setLostItems(lostItems); // Save the updated array
+                
+                button.disabled = false;
+                button.innerHTML = originalBtnText;
+
+                showModal("Item updated successfully!");
+                showView('userMyItems'); // Go back to the list
+                currentEditingItemId = null; // Clear editing state
+
+            } catch (error) {
+                console.error("Error saving item:", error);
+                showModal("An error occurred while saving.", true);
+                button.disabled = false;
+                button.innerHTML = originalBtnText;
+            }
+        }
+        
+        /**
+         * Handles click on a delete button in the admin panel.
+         */
+        function handleAdminDeleteClick(e) {
+            if (e.target.matches('.admin-delete-btn')) {
+                const itemId = e.target.dataset.itemId;
+                const itemType = e.target.dataset.itemType;
+                showModal(
+                    "Are you sure you want to permanently delete this item? This action cannot be undone.", 
+                    false, // not an error
+                    true, // IS a confirm
+                    { action: 'deleteItem', itemId, itemType }
+                );
+            }
+        }
+        
+        /**
+         * Deletes an item from localStorage.
+         */
+        async function handleAdminDeleteItem(itemId, itemType) {
+            try {
+                if (itemType === 'lost') {
+                    let items = getLostItems();
+                    items = items.filter(i => i.id !== itemId);
+                    setLostItems(items);
+                } else { // 'found'
+                    let items = getFoundItems();
+                    items = items.filter(i => i.id !== itemId);
+                    setFoundItems(items);
+                }
+                
+                closeModal();
+                showModal("Item deleted successfully.");
+                renderAdminView(); // Refresh the admin list
+            } catch (error) {
+                console.error("Error deleting item:", error);
+                closeModal();
+                showModal("Failed to delete item.", true);
+            }
+        }
+
+        // --- View & UI Rendering ---
+
+        /**
+         * Switches the visible view.
+         */
+        function showView(viewName) {
+            currentView = viewName;
+            document.querySelectorAll('.view').forEach(v => v.classList.add('hidden'));
+            const viewElement = document.getElementById(`${viewName}View`);
+            if (viewElement) {
+                viewElement.classList.remove('hidden');
+            } else {
+                console.error(`View not found: ${viewName}View`);
+            }
+
+            // Specific render actions on view switch
+            if (viewName === 'admin') {
+                renderAdminView();
+            }
+            if (viewName === 'userDashboard') {
+                const myLostItems = getLostItems().filter(i => i.reportedBy === userId && i.status === 'lost').length;
+                const myPendingRequests = getContactRequests().filter(req => req.lostUserId === userId && req.status === 'pending').length;
+                const myRecoveredItems = getLostItems().filter(i => i.reportedBy === userId && i.status === 'found').length;
+                document.getElementById('userStatActive').textContent = myLostItems;
+                document.getElementById('userStatPending').textContent = myPendingRequests;
+                document.getElementById('userStatRecovered').textContent = myRecoveredItems;
+            }
+            if (viewName === 'userReport') {
+                userReportTab('lost');
+            }
+            if (viewName === 'userMyItems') {
+                renderMyItemsList();
+            }
+            if (viewName === 'userMyRequests') {
+                renderMyRequestsList();
+            }
+            if (viewName === 'userMyRecovered') {
+                renderMyRecoveredList();
+            }
+        }
+
+        /**
+         * Switches the active tab in the User Report view.
+         */
+        function userReportTab(tabName) {
+            document.getElementById('userTabLost').classList.toggle('bg-blue-600', tabName === 'lost');
+            document.getElementById('userTabLost').classList.toggle('bg-gray-700', tabName !== 'lost');
+            document.getElementById('userTabFound').classList.toggle('bg-blue-600', tabName === 'found');
+            document.getElementById('userTabFound').classList.toggle('bg-gray-700', tabName !== 'found');
+            document.getElementById('lostFormContainer').classList.toggle('hidden', tabName !== 'lost');
+            document.getElementById('foundFormContainer').classList.toggle('hidden', tabName !== 'found');
+        }
+
+        /**
+         * Switches the active tab in the Admin view.
+         */
+        function adminTab(tabName) {
+            currentAdminTab = tabName;
+            // Update tabs
+            document.getElementById('adminTabReport').classList.toggle('bg-blue-600', tabName === 'report');
+            document.getElementById('adminTabReport').classList.toggle('bg-gray-700', tabName !== 'report');
+            document.getElementById('adminTabLost').classList.toggle('bg-blue-600', tabName === 'lost');
+            document.getElementById('adminTabLost').classList.toggle('bg-gray-700', tabName !== 'lost');
+            document.getElementById('adminTabFound').classList.toggle('bg-blue-600', tabName === 'found');
+            document.getElementById('adminTabFound').classList.toggle('bg-gray-700', tabName !== 'found');
+            document.getElementById('adminTabRequests').classList.toggle('bg-blue-600', tabName === 'requests'); 
+            document.getElementById('adminTabRequests').classList.toggle('bg-gray-700', tabName !== 'requests'); 
+            document.getElementById('adminTabRecovered').classList.toggle('bg-blue-600', tabName === 'recovered'); 
+            document.getElementById('adminTabRecovered').classList.toggle('bg-gray-700', tabName !== 'recovered'); 
+            
+            renderAdminView();
+        }
+
+        /**
+         * Renders the content for the currently active admin tab.
+         */
+        function renderAdminView() {
+            const allLostItems = getLostItems();
+            const activeLostItems = allLostItems.filter(i => i.status === 'lost');
+            const recoveredItems = allLostItems.filter(i => i.status === 'found');
+            const allFoundItems = getFoundItems();
+            const pendingRequests = getContactRequests().filter(r => r.status === 'pending');
+
+            // Calculate and render stats
+            document.getElementById('adminStatLost').textContent = activeLostItems.length;
+            document.getElementById('adminStatFound').textContent = allFoundItems.length;
+            document.getElementById('adminStatPending').textContent = pendingRequests.length;
+            document.getElementById('adminStatRecovered').textContent = recoveredItems.length;
+
+            // Show content
+            document.getElementById('adminReport').classList.toggle('hidden', currentAdminTab !== 'report');
+            document.getElementById('adminLostListContainer').classList.toggle('hidden', currentAdminTab !== 'lost');
+            document.getElementById('adminFoundListContainer').classList.toggle('hidden', currentAdminTab !== 'found');
+            document.getElementById('adminRequestsList').classList.toggle('hidden', currentAdminTab !== 'requests'); 
+            document.getElementById('adminRecoveredListContainer').classList.toggle('hidden', currentAdminTab !== 'recovered'); 
+
+            if (currentAdminTab === 'report') {
+                renderAdminMatchReport('adminReport');
+            } else if (currentAdminTab === 'lost') {
+                applyAdminFilters('lost'); // This function will call renderItemList
+            } else if (currentAdminTab === 'found') {
+                applyAdminFilters('found'); // This function will call renderItemList
+            } else if (currentAdminTab === 'requests') { 
+                renderAdminRequestsList('adminRequestsList');
+            } else if (currentAdminTab === 'recovered') { 
+                applyAdminFilters('recovered'); // This function will call renderItemList
+            }
+        }
+        
+        /**
+         * Applies filters and search, then calls renderItemList (for Admin).
+         */
+        function applyAdminFilters(listType) {
+            let items;
+            let elementId;
+            let itemType;
+
+            if (listType === 'lost') {
+                items = getLostItems().filter(i => i.status === 'lost');
+                elementId = 'adminLostList';
+                itemType = 'lost';
+            } else if (listType === 'found') {
+                items = getFoundItems();
+                elementId = 'adminFoundList';
+                itemType = 'found';
+            } else { // 'recovered'
+                items = getLostItems().filter(i => i.status === 'found');
+                elementId = 'adminRecoveredList';
+                itemType = 'lost';
+            }
+
+            const filterControlsId = listType === 'recovered' ? 'adminRecoveredFilters' : `admin${listType.charAt(0).toUpperCase() + listType.slice(1)}Filters`;
+            const filters = document.getElementById(filterControlsId);
+            const searchTerm = filters.querySelector('.admin-search-input').value.toLowerCase();
+            const location = filters.querySelector('.admin-loc-filter').value;
+            const category = filters.querySelector('.admin-cat-filter').value;
+
+            const filteredItems = items.filter(item => {
+                const nameMatch = item.name.toLowerCase().includes(searchTerm);
+                const descMatch = item.description.toLowerCase().includes(searchTerm);
+                const locMatch = (location === '') || (item.location === location);
+                const catMatch = (category === '') || (item.category === category);
+                
+                return (nameMatch || descMatch) && locMatch && catMatch;
+            });
+            
+            renderItemList(filteredItems, elementId, itemType);
+        }
+        
+        function renderItemList(items, elementId, itemType) {
+            const container = document.getElementById(elementId);
+            if (!container) return;
+            
+            // Sort by date, newest first
+            items.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+            
+            if (items.length === 0) {
+                container.innerHTML = `<p class="text-gray-400 text-center">No items match the current filters.</p>`;
+                return;
+            }
+
+            container.innerHTML = items.map(item => {
+                // Determine status for display
+                let statusBadge = '';
+                if (item.status === 'lost') {
+                    statusBadge = `<span class="ml-3 inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-yellow-800 text-yellow-200">Lost</span>`;
+                } else if (item.status === 'found') {
+                    statusBadge = `<span class="ml-3 inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-green-800 text-green-200">Recovered</span>`;
+                }
+
+                // Delete button
+                const deleteButton = `
+                    <button class="admin-delete-btn text-sm text-red-500 hover:text-red-400 font-medium transition duration-200" 
+                        data-item-id="${item.id}" 
+                        data-item-type="${itemType}">
+                        Delete Item
+                    </button>
+                `;
+                
+                // Find the username from the mock DB
+                const reporterUsername = Object.keys(mockUserDatabase).find(k => mockUserDatabase[k].uid === item.reportedBy) || 'Unknown User';
+
+                return `
+                <div class="bg-gray-900 p-4 rounded-lg shadow-md mb-4 border border-gray-700">
+                    <div class="flex justify-between items-center">
+                        <h3 class="text-xl font-semibold text-white">${item.name}</h3>
+                        ${statusBadge}
+                    </div>
+                    <p class="text-gray-300 mt-2">${item.description}</p>
+                    <div class="mt-3 text-sm text-gray-400 grid grid-cols-1 sm:grid-cols-2 gap-x-4">
+                        <p><strong>Category:</strong> ${item.category || 'N/A'}</p>
+                        <p><strong>Location:</strong> ${item.location || 'N/A'}</p>
+                        <p><strong>Contact:</strong> ${item.phone}</p>
+                        <p><strong>Reported By:</strong> ${reporterUsername}</p>
+                    </div>
+                    <p class="text-xs text-gray-500 mt-2"><strong>ID:</strong> ${item.id} | <strong>Reported:</strong> ${new Date(item.timestamp).toLocaleDateString()}</p>
+                    <div class="mt-4 text-right">
+                        ${deleteButton}
+                    </div>
+                </div>
+            `}).join('');
+        }
+
+        /**
+         * Renders the user's own lost items with a match button and number input.
+         * Only shows items that have a status of 'lost'.
+         */
+        function renderMyItemsList() {
+            const container = document.getElementById('myItemsList');
+            if (!container) return;
+
+            const myLostItems = getLostItems().filter(item => item.reportedBy === userId && item.status === 'lost');
+            
+            // Sort by date, newest first
+            myLostItems.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+            
+            if (myLostItems.length === 0) {
+                container.innerHTML = `<p class="text-gray-400 text-center">You have no active lost items.</p>`;
+                return;
+            }
+
+            container.innerHTML = myLostItems.map(item => `
+                <div class="bg-gray-800 p-4 rounded-lg shadow-md mb-4 border border-gray-700">
+                    <div class="flex flex-col sm:flex-row justify-between sm:items-center">
+                        <div>
+                            <h3 class="text-xl font-semibold text-white">${item.name}</h3>
+                            <p class="text-xs text-gray-500 mt-1">Reported: ${new Date(item.timestamp).toLocaleString()}</p>
+                            <p class="text-gray-300 mt-2 text-sm">${item.description}</p>
+                            <p class="text-sm text-gray-400 mt-2"><strong>Location:</strong> ${item.location || 'N/A'}</p>
+                            <p class="text-sm text-gray-400 mt-1"><strong>Category:</strong> ${item.category || 'N/A'}</p>
+                        </div>
+                        <div class="flex flex-col items-stretch sm:items-end mt-4 sm:mt-0 space-y-2">
+                            <div class="flex items-center space-x-2">
+                                <label for="k-count-${item.id}" class="text-sm text-gray-300">Show Top:</label>
+                                <input type="number" id="k-count-${item.id}" value="5" min="1" max="10" class="w-16 bg-gray-700 text-white rounded-md border-gray-600 text-center focus:border-blue-500 focus:ring-blue-500">
+                                <button class="find-matches-btn w-auto bg-green-500 hover:bg-green-600 text-white font-bold py-2 px-3 rounded-lg transition duration-200" data-item-id="${item.id}">
+                                    Find Matches
+                                </button>
+                            </div>
+                            <button class="edit-item-btn w-full sm:w-auto bg-gray-500 hover:bg-gray-600 text-white font-bold py-2 px-3 rounded-lg transition duration-200" data-item-id="${item.id}">
+                                Edit Item
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        
+        function renderMyRecoveredList() {
+            const container = document.getElementById('myRecoveredList');
+            if (!container) return;
+
+            const myRecoveredItems = getLostItems().filter(item => item.reportedBy === userId && item.status === 'found');
+            
+            // Sort by date, newest first
+            myRecoveredItems.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+            
+            if (myRecoveredItems.length === 0) {
+                container.innerHTML = `<p class="text-gray-400 text-center">You have not recovered any items yet.</p>`;
+                return;
+            }
+
+            container.innerHTML = myRecoveredItems.map(item => `
+                <div class="bg-gray-800 p-4 rounded-lg shadow-md mb-4 border border-gray-700">
+                    <div class="flex justify-between items-center">
+                        <h3 class="text-xl font-semibold text-white">${item.name}</h3>
+                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-green-800 text-green-200">Recovered</span>
+                    </div>
+                    <p class="text-xs text-gray-500 mt-1">Reported: ${new Date(item.timestamp).toLocaleString()}</p>
+                    <p class="text-gray-300 mt-2 text-sm">${item.description}</p>
+                    <p class="text-sm text-gray-400 mt-2"><strong>Original Location:</strong> ${item.location || 'N/A'}</p>
+                    <p class="text-sm text-gray-400 mt-1"><strong>Category:</strong> ${item.category || 'N/A'}</p>
+                </div>
+            `).join('');
+        }
+        
+    
+        function renderMyRequestsList() {
+            const container = document.getElementById('myRequestsList');
+            if (!container) return;
+            
+            const myRequests = getContactRequests().filter(req => req.lostUserId === userId);
+            if (myRequests.length === 0) {
+                container.innerHTML = `<p class="text-gray-400 text-center">You have not made any contact requests.</p>`;
+                return;
+            }
+            
+            // Sort by date, newest first
+            myRequests.sort((a, b) => new Date(b.requestedAt) - new Date(a.requestedAt));
+
+            container.innerHTML = myRequests.map(req => {
+                let statusColor = 'text-yellow-400';
+                let statusText = 'Pending Approval';
+                let contactInfo = '';
+                let actionButtons = ''; // New: buttons for user action
+
+                // Check the lost item's status
+                const lostItem = getLostItems().find(item => item.id === req.lostItemId);
+                const itemStatus = lostItem ? lostItem.status : 'lost';
+
+                if (req.status === 'approved') {
+                    statusColor = 'text-green-400';
+                    statusText = 'Approved';
+                    contactInfo = `<p class="text-sm text-gray-200 mt-2"><strong>Founder Contact:</strong> ${req.foundUserPhone || 'Not provided'}</p>`;
+                    
+                    // If approved AND the item is still 'lost' AND the request hasn't been actioned
+                    if (itemStatus === 'lost' && !req.userAction) {
+                        actionButtons = `
+                            <div class="mt-4 pt-4 border-t border-gray-700">
+                                <p class="text-sm text-white mb-3">Was this a match? Let us know!</p>
+                                <div class="flex space-x-2">
+                                    <button class="mark-found-btn w-full bg-green-500 hover:bg-green-600 text-white font-bold py-2 px-3 rounded-lg text-sm" data-request-id="${req.id}" data-lost-item-id="${req.lostItemId}" data-found-item-id="${req.foundItemId}">
+                                        Yes, I found it!
+                                    </button>
+                                    <button class="mark-not-found-btn w-full bg-gray-500 hover:bg-gray-600 text-white font-bold py-2 px-3 rounded-lg text-sm" data-request-id="${req.id}">
+                                        No, it wasn't a match
+                                    </button>
+                                </div>
+                            </div>
+                        `;
+                    } else if (req.userAction === 'not-found') {
+                        // NEW: User clicked "No", update status text
+                        statusText = 'Item not match';
+                        statusColor = 'text-gray-400';
+                        actionButtons = ''; // Hide buttons
+                        // contactInfo += `<p class="text-sm text-gray-400 mt-2">You marked this as not a match.</p>`; // Removed this line
+                    } else if (req.userAction === 'found'){
+                        // This case should be handled by itemStatus check below, but good for clarity
+                        statusText = 'Item Recovered';
+                        statusColor = 'text-blue-400';
+                        actionButtons = '';
+                    }
+
+                } else if (req.status === 'denied') {
+                    statusColor = 'text-red-400';
+                    statusText = 'Denied';
+                    contactInfo = `<p class="text-sm text-gray-400 mt-2">This request was denied by the administrator.</p>`;
+                }
+                
+                // If the item itself was marked 'found' (possibly from another request)
+                if (itemStatus === 'found') {
+                    statusText = 'Item Recovered';
+                    statusColor = 'text-blue-400';
+                    actionButtons = ''; // Hide buttons if item is already found
+                    if (!req.userAction) { // Only show this if user hasn't actioned this specific request
+                        contactInfo = `<p class="text-sm text-blue-300 mt-2">You have marked this lost item as found.</p>`;
+                    }
+                }
+
+                return `
+                    <div class="bg-gray-800 p-4 rounded-lg shadow-md mb-4 border border-gray-700">
+                        <h3 class="text-xl font-semibold text-white">Found Item: ${req.foundItemName}</h3>
+                        <p class="text-gray-300 mt-1 text-sm">For your lost item: ${req.lostItemName}</p>
+                        <p class="mt-3 font-semibold ${statusColor}">Status: ${statusText}</p>
+                        ${contactInfo}
+                        <p class="text-xs text-gray-500 mt-3">Requested on: ${new Date(req.requestedAt).toLocaleString()}</p>
+                        ${actionButtons}
+                    </div>
+                `;
+            }).join('');
+        }
+        
+    
+        function renderAdminMatchReport(elementId) {
+            const container = document.getElementById(elementId);
+            if (!container) return;
+            
+            const lostItems = getLostItems();
+            const foundItems = getFoundItems();
+
+            // Filter to only include items that are still 'lost'
+            const activeLostItems = lostItems.filter(item => item.status === 'lost');
+            
+            // Sort by date, newest first
+            activeLostItems.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+
+            if (activeLostItems.length === 0 || foundItems.length === 0) {
+                container.innerHTML = `<p class="text-gray-400 text-center">Need at least one active lost item AND one found item to run a report.</p>`;
+                return;
+            }
+
+            let reportHTML = '';
+            for (const lostItem of activeLostItems) {
+                // Filter found items to exclude those reported by the *same user*
+                const validFoundItems = foundItems.filter(item => item.reportedBy !== lostItem.reportedBy);
+
+                const scores = validFoundItems.map(foundItem => ({
+                    item: foundItem,
+                    score: calculateMatchScore(lostItem, foundItem) 
+                }));
+
+                scores.sort((a, b) => b.score - a.score);
+                const topMatches = scores.filter(s => s.score > 0.1).slice(0, 3); // Admin report always shows top 3 with > 10% score
+
+                reportHTML += `
+                    <div class="bg-gray-900 p-5 rounded-lg shadow-xl mb-6 border border-gray-700">
+                        <h3 class="text-2xl font-bold text-blue-300">Matches for Lost Item: ${lostItem.name}</h3>
+                        <p class="text-sm text-gray-400">Reported: ${new Date(lostItem.timestamp).toLocaleDateString()}</p>
+                        <p class="text-sm text-gray-400">Category: ${lostItem.category || 'N/A'} | Location: ${lostItem.location || 'N/A'}</p>
+                        <p class="text-gray-300 my-2 italic">"${lostItem.description}"</p>
+                        <hr class="border-gray-600 my-4">
+                `;
+
+                if (validFoundItems.length === 0) {
+                    reportHTML += `<p class="text-gray-400">No found items from other users to compare against.</p>`;
+                } else if (topMatches.length === 0) {
+                    reportHTML += `<p class="text-gray-400">No significant matches found.</p>`;
+                } else {
+                    reportHTML += `<h4 class="text-lg font-semibold text-white mb-3">Top Matches:</h4>`;
+                    reportHTML += topMatches.map((match, index) => `
+                        <div class="bg-gray-700 p-4 rounded-lg mb-3">
+                            <div class="flex justify-between items-center mb-2">
+                                <span class="text-xl font-semibold text-green-300">Match #${index + 1}</span>
+                                <span class="text-lg font-bold text-green-300">Score: ${(match.score * 100).toFixed(1)}%</span>
+                            </div>
+                            <h5 class="text-lg font-semibold text-white">${match.item.name}</h5>
+                            <p class="text-gray-300 text-sm mt-1"><em>"${match.item.description}"</em></p>
+                            <div class="mt-2 text-xs text-gray-400">
+                                <p><strong>Category:</strong> ${match.item.category || 'N/A'}</p>
+                                <p><strong>Location:</strong> ${match.item.location || 'N/A'}</p>
+                                <p><strong>Contact:</strong> ${match.item.phone}</p>
+                            </div>
+                        </div>
+                    `).join('');
+                }
+                reportHTML += `</div>`;
+            }
+            container.innerHTML = reportHTML;
+        }
+
+    
+        function renderAdminRequestsList(elementId) {
+            const container = document.getElementById(elementId);
+            if (!container) return;
+            
+            const contactRequests = getContactRequests();
+
+            if (contactRequests.length === 0) {
+                container.innerHTML = `<p class="text-gray-400 text-center">No contact requests.</p>`;
+                return;
+            }
+
+            // Sort by date, newest first
+            const sortedRequests = [...contactRequests].sort((a, b) => new Date(b.requestedAt) - new Date(a.requestedAt));
+
+            // Helper to render a small item card for the request view
+            const renderItemCard = (item, title, isRecovered = false) => {
+                if (isRecovered) {
+                    return `
+                        <div class="flex-1 bg-gray-800 p-3 rounded-lg border border-gray-700 opacity-60">
+                            <h4 class="text-lg font-semibold text-white">${title}</h4>
+                            <p class="text-base font-medium text-green-400 mt-1">Item Recovered</p>
+                            <p class="text-sm text-gray-300 mt-1">This item has been successfully recovered and claimed.</p>
+                        </div>
+                    `;
+                }
+                if (!item) {
+                    return `
+                        <div class="flex-1 bg-gray-800 p-3 rounded-lg border border-gray-700 opacity-60">
+                            <h4 class="text-lg font-semibold text-red-400">${title}</h4>
+                            <p class="text-sm text-red-300">Error: This item seems to have been deleted or is missing.</p>
+                        </div>
+                    `;
+                }
+                return `
+                    <div class="flex-1 bg-gray-800 p-3 rounded-lg border border-gray-700">
+                        <h4 class="text-lg font-semibold text-white">${title}</h4>
+                        <p class="text-base font-medium text-blue-300">${item.name}</p>
+                        <p class="text-sm text-gray-300 mt-1 italic">"${item.description}"</p>
+                        <div class="mt-2 text-xs text-gray-400">
+                            <p><strong>Category:</strong> ${item.category || 'N/A'}</p>
+                            <p><strong>Location:</strong> ${item.location || 'N/A'}</p>
+                            <p><strong>Contact:</strong> ${item.phone}</p>
+                        </div>
+                    </div>
+                `;
+            };
+
+            container.innerHTML = sortedRequests.map(req => {
+                let statusEl = '';
+                let userActionNote = ''; // NEW: Note for admin
+                
+                // Find the full item objects
+                const lostItem = getLostItems().find(i => i.id === req.lostItemId);
+                const foundItem = getFoundItems().find(i => i.id === req.foundItemId);
+                
+                // Find the username from the mock DB
+                const reqUsername = Object.keys(mockUserDatabase).find(k => mockUserDatabase[k].uid === req.lostUserId) || 'Unknown User';
+                
+                let foundItemCardHtml;
+
+                if (req.status === 'pending') {
+                    // Check if lost item is still lost. If it's already found, we can't approve.
+                    if (lostItem && lostItem.status === 'found') {
+                        statusEl = `<p class="mt-4 text-blue-400 font-semibold">Status: User has already recovered this item.</p>`;
+                        foundItemCardHtml = renderItemCard(foundItem, 'Found Item Details');
+                    }
+                    // Check if found item still exists. If not, we can't approve.
+                    else if (!foundItem) {
+                        statusEl = `<p class="mt-4 text-red-400 font-semibold">Status: Cannot approve. Found item has been deleted or claimed.</p>`;
+                        foundItemCardHtml = renderItemCard(null, 'Found Item Details');
+                    }
+                    else {
+                        statusEl = `
+                            <div class="flex space-x-2 mt-4">
+                                <button class="approve-request-btn w-full bg-green-500 hover:bg-green-600 text-white font-bold py-2 px-3 rounded-lg text-sm" data-request-id="${req.id}">Approve</button>
+                                <button class="deny-request-btn w-full bg-red-500 hover:bg-red-600 text-white font-bold py-2 px-3 rounded-lg text-sm" data-request-id="${req.id}">Deny</button>
+                            </div>
+                        `;
+                        foundItemCardHtml = renderItemCard(foundItem, 'Found Item Details');
+                    }
+                } else if (req.status === 'approved') {
+                    statusEl = `<p class="mt-4 text-green-400 font-semibold">Status: Approved</p>`;
+                    // If the lost item is now found, it means this request was successful.
+                    if (lostItem && lostItem.status === 'found') {
+                        foundItemCardHtml = renderItemCard(null, 'Found Item Details', true); // Show "Item Recovered"
+                    } else if (!foundItem) {
+                        // This case should be rare (approved, but item deleted before user could mark found)
+                        foundItemCardHtml = renderItemCard(null, 'Found Item Details'); // Show "Missing"
+                    } else {
+                        // Approved, but user hasn't marked it yet (or marked "not a match")
+                        foundItemCardHtml = renderItemCard(foundItem, 'Found Item Details');
+                        // NEW: Check if user marked as not a match
+                        if(req.userAction === 'not-found') {
+                             userActionNote = `<p class="text-sm text-gray-400 mt-2">(User marked this as not a match)</p>`;
+                        }
+                    }
+
+                } else { // req.status === 'denied'
+                    statusEl = `<p class="mt-4 text-red-400 font-semibold">Status: Denied</p>`;
+                    foundItemCardHtml = renderItemCard(foundItem, 'Found Item Details');
+                }
+
+
+                return `
+                    <div class="bg-gray-900 p-4 rounded-lg shadow-md mb-4 border border-gray-700">
+                        <p class="text-sm text-gray-400">Request from User: ${reqUsername}</p>
+                        <p class="xs text-gray-500">Requested on: ${new Date(req.requestedAt).toLocaleString()}</p>
+                        
+                        <div class="flex flex-col md:flex-row gap-4 mt-4">
+                            <!-- Lost Item Card -->
+                            ${renderItemCard(lostItem, 'Lost Item Details')}
+                            
+                            <!-- Found Item Card -->
+                            ${foundItemCardHtml}
+                        </div>
+                        
+                        ${statusEl}
+                        ${userActionNote} <!-- NEW: Added user action note -->
+                    </div>
+                `;
+            }).join('');
+        }
+
+        
+        function showUserMatchResults(lostItem, k) {
+            if (!lostItem) return;
+            currentLostItemForMatch = lostItem; // Store for re-rendering
+
+            const container = document.getElementById('matchResultContainer');
+            if (!container) return;
+
+            let reportHTML = `
+                <div class="bg-gray-800 p-5 rounded-lg shadow-xl mb-6 border border-gray-700">
+                    <h3 class="text-2xl font-bold text-blue-300">Showing Matches for:</h3>
+                    <h4 class="text-xl font-semibold text-white mt-2">${lostItem.name}</h4>
+                    <p class="text-sm text-gray-400 mt-1">Category: ${lostItem.category || 'N/A'} | Location: ${lostItem.location || 'N/A'}</p>
+                    <p class="text-gray-300 my-2 italic">"${lostItem.description}"</p>
+                </div>
+                <h2 class="text-2xl font-bold text-white mb-4">Top ${k} Potential Matches</h2>
+            `;
+            
+            // Get a list of "found item" IDs that this user has *rejected* for *this specific lost item*.
+            const allRequests = getContactRequests();
+            const rejectedFoundItemIds = new Set(
+                allRequests
+                    .filter(req => req.lostItemId === lostItem.id && req.userAction === 'not-found')
+                    .map(req => req.foundItemId)
+            );
+
+            const validFoundItems = getFoundItems().filter(item => {
+                return item.reportedBy !== lostItem.reportedBy && 
+                       !rejectedFoundItemIds.has(item.id);
+            });
+
+            if (validFoundItems.length === 0) {
+                reportHTML += `<p class="text-gray-400 text-center">No new matches found in the system. Check back later!</p>`;
+            } else {
+                const scores = validFoundItems.map(foundItem => ({
+                    item: foundItem,
+                    score: calculateMatchScore(lostItem, foundItem)
+                }));
+
+                scores.sort((a, b) => b.score - a.score);
+                const topMatches = scores.filter(s => s.score > 0.1).slice(0, k); // Only show scores > 10%
+
+                if (topMatches.length === 0) {
+                    reportHTML += `<p class="text-gray-400">No significant matches found in the system. We will keep your report on file.</p>`;
+                } else {
+                    const contactRequests = getContactRequests();
+                    reportHTML += topMatches.map((match, index) => {
+                        // Check if a request already exists
+                        const existingRequest = contactRequests.find(
+                            req => req.lostItemId === lostItem.id && req.foundItemId === match.item.id
+                        );
+                        
+                        let buttonHtml = '';
+                        if (existingRequest) {
+                            if (existingRequest.status === 'pending') {
+                                buttonHtml = `<button class="w-full sm:w-auto mt-3 bg-yellow-500 text-white font-bold py-2 px-4 rounded-lg text-sm" disabled>Request Pending</button>`;
+                            } else if (existingRequest.status === 'approved') {
+                                // NEW Check if user actioned it
+                                if (existingRequest.userAction === 'not-found') {
+                                    buttonHtml = `<button class="w-full sm:w-auto mt-3 bg-gray-500 text-white font-bold py-2 px-4 rounded-lg text-sm" disabled>Marked as Not Match</button>`;
+                                } else {
+                                     buttonHtml = `<button class="w-full sm:w-auto mt-3 bg-green-500 text-white font-bold py-2 px-4 rounded-lg text-sm" disabled>Approved (See My Requests)</button>`;
+                                }
+                            } else { // Denied
+                                buttonHtml = `<button class="w-full sm:w-auto mt-3 bg-red-500 text-white font-bold py-2 px-4 rounded-lg text-sm" disabled>Request Denied</button>`;
+                            }
+                        } else {
+                            buttonHtml = `<button class="request-contact-btn w-full sm:w-auto mt-3 bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-4 rounded-lg text-sm transition duration-200" data-found-item-id="${match.item.id}">Request Contact</button>`;
+                        }
+
+                        return `
+                        <div class="bg-gray-800 p-4 rounded-lg mb-3 border border-gray-700">
+                            <div class="flex flex-col sm:flex-row justify-between sm:items-center mb-2">
+                                <span class="text-xl font-semibold text-green-300">Match #${index + 1}</span>
+                                <span class="text-lg font-bold text-green-300 mt-1 sm:mt-0">Score: ${(match.score * 100).toFixed(1)}%</span>
+                            </div>
+                            <h5 class="text-lg font-semibold text-white">${match.item.name}</h5>
+                            <p class="text-gray-300 text-sm mt-1"><em>"${match.item.description}"</em></p>
+                            <div class="mt-2 text-sm text-gray-400">
+                                <p><strong>Category:</strong> ${match.item.category || 'N/A'}</p>
+                                <p><strong>Location Found:</strong> ${match.item.location || 'N/A'}</p>
+                            </div>
+                            <!-- Contact Request Button -->
+                            <div class="mt-2 text-right">
+                                ${buttonHtml}
+                            </div>
+                        </div>
+                    `;
+                    }).join('');
+                }
+            }
+            
+            container.innerHTML = reportHTML;
+            showView('matchResult'); 
+        }
+
+       
+        function showEditItemView(itemId) {
+            const item = getLostItems().find(i => i.id === itemId);
+            if (!item) {
+                showModal("Could not find item to edit.", true);
+                return;
+            }
+
+            // Store the ID of the item being edited
+            currentEditingItemId = item.id;
+
+            // Pre-fill the form
+            const form = document.getElementById('editForm');
+            form.querySelector(`[name="name"]`).value = item.name;
+            form.querySelector(`[name="description"]`).value = item.description;
+            form.querySelector(`[name="location"]`).value = item.location;
+            form.querySelector(`[name="category"]`).value = item.category;
+            form.querySelector(`[name="phone"]`).value = item.phone;
+
+            // Show the edit view
+            showView('editItem');
+        }
+
+        
+        async function handleContactRequest(foundItemId) {
+            const lostItem = currentLostItemForMatch;
+            const foundItem = getFoundItems().find(item => item.id === foundItemId);
+
+            if (!lostItem || !foundItem) {
+                showModal("Error creating request. Item not found.", true);
+                return;
+            }
+            
+            // Ensure we're using the full item object, not just a reference
+            const finalLostItem = getLostItems().find(item => item.id === lostItem.id) || lostItem;
+
+            const requestData = {
+                id: 'req_' + Date.now(), // Unique ID
+                lostItemId: finalLostItem.id,
+                foundItemId: foundItem.id,
+                lostItemName: finalLostItem.name,
+                foundItemName: foundItem.name,
+                lostUserId: userId,
+                foundUserId: foundItem.reportedBy,
+                status: 'pending',
+                requestedAt: new Date().toISOString(),
+                lostUserPhone: finalLostItem.phone, 
+                foundUserPhone: '' // Admin will fill this
+            };
+
+            try {
+                let contactRequests = getContactRequests();
+                contactRequests.push(requestData);
+                setContactRequests(contactRequests);
+                showModal("Contact request sent successfully! You can check the status on your dashboard.");
+                
+                // Find the button that was clicked and update it
+                const clickedButton = document.querySelector(`.request-contact-btn[data-found-item-id="${foundItemId}"]`);
+                if(clickedButton) {
+                    clickedButton.disabled = true;
+                    clickedButton.textContent = 'Request Pending';
+                    clickedButton.classList.remove('bg-blue-500', 'hover:bg-blue-600');
+                    clickedButton.classList.add('bg-yellow-500');
+                }
+            } catch (error) {
+                console.error("Error creating contact request:", error, requestData);
+                showModal("There was an error sending your request.", true);
+            }
+        }
+
+    
+        async function handleAdminRequestAction(requestId, action) {
+            let contactRequests = getContactRequests();
+            const request = contactRequests.find(req => req.id === requestId);
+            if (!request) {
+                showModal("Could not find the request to update.", true);
+                return;
+            }
+
+            request.status = action;
+
+            if (action === 'approved') {
+                // Find the found item to get the phone number
+                const foundItem = getFoundItems().find(item => item.id === request.foundItemId);
+                if (foundItem) {
+                    request.foundUserPhone = foundItem.phone;
+                } else {
+                    showModal("Could not find the original found item's phone. Approving without contact info.", true);
+                }
+            }
+
+            try {
+                setContactRequests(contactRequests);
+                showModal(`Request has been ${action}.`);
+                // Re-render the admin list
+                renderAdminRequestsList('adminRequestsList');
+            } catch (error)
+            {
+                console.error("Error updating request:", error);
+                showModal("Failed to update request status.", true);
+            }
+        }
+
+        
+        async function handleMarkItemFound(lostItemId, requestId, foundItemId) {
+            // 1. Mark the Lost Item as 'found'
+            let lostItems = getLostItems();
+            const item = lostItems.find(i => i.id === lostItemId);
+            if (!item) {
+                showModal("Could not find the lost item to update.", true);
+                return;
+            }
+            item.status = 'found'; // Set item status to 'found'
+            setLostItems(lostItems);
+
+            // 2. Delete the Found Item from the system
+            let foundItems = getFoundItems();
+            foundItems = foundItems.filter(i => i.id !== foundItemId);
+            setFoundItems(foundItems);
+
+            // 3. Update the Request to show it's been actioned
+            let contactRequests = getContactRequests();
+            const request = contactRequests.find(req => req.id === requestId);
+            if (request) {
+                request.userAction = 'found'; // Mark that user action was taken
+                setContactRequests(contactRequests);
+            }
+            
+            showModal("That's great news! We've marked this item as recovered and removed the found item from the system.");
+            renderMyRequestsList(); // Refresh the requests list
+        }
+
+        
+        async function handleMarkItemNotFound(requestId) {
+            // Update the request to show it's been actioned
+            let contactRequests = getContactRequests();
+            const request = contactRequests.find(req => req.id === requestId);
+            if (!request) {
+                showModal("Could not find the request to update.", true);
+                return;
+            }
+
+            request.userAction = 'not-found'; // Mark that user action was taken
+            setContactRequests(contactRequests);
+            
+            showModal("Thank you for the update. Your item will remain active in the system.");
+            renderMyRequestsList(); // Refresh the requests list
+        }
+
+        // --- Modal & UI Helpers ---
+
+        /**
+         * Renders the options for the location and category dropdowns.
+         */
+        function renderSelectOptions() {
+            const locations = [
+                "Library",      "CCD",       "Gym",
+                                "Orion",        "MIG",       "LOGOS",
+                                "COKE Station", "2K Market", "Other"
+            ];
+            const categories = [
+                "Electronics", "Keys/Wallet/ID", "Bags/Backpacks",
+                "Clothing/Accessories", "Books/Notes", "Other"
+            ];
+            
+            const locSelects = document.querySelectorAll('select[name="location"]');
+            const catSelects = document.querySelectorAll('select[name="category"]');
+            const adminLocFilters = document.querySelectorAll('.admin-loc-filter');
+            const adminCatFilters = document.querySelectorAll('.admin-cat-filter');
+
+            const locOptions = `<option value="">Select a location...</option>` +
+                             locations.map(loc => `<option value="${loc}">${loc}</option>`).join('');
+            const catOptions = `<option value="">Select a category...</option>` +
+                             categories.map(cat => `<option value="${cat}">${cat}</option>`).join('');
+                             
+            const adminLocOptions = `<option value="">All Locations</option>` +
+                                  locations.map(loc => `<option value="${loc}">${loc}</option>`).join('');
+            const adminCatOptions = `<option value="">All Categories</option>` +
+                                  categories.map(cat => `<option value="${cat}">${cat}</option>`).join('');
+
+            locSelects.forEach(select => select.innerHTML = locOptions);
+            catSelects.forEach(select => select.innerHTML = catOptions);
+            adminLocFilters.forEach(select => select.innerHTML = adminLocOptions);
+            adminCatFilters.forEach(select => select.innerHTML = adminCatOptions);
+        }
+
+        /**
+         * Shows a message modal.
+         */
+        function showModal(message, isError = false, isConfirm = false, data = null) {
+            const modal = document.getElementById('messageModal');
+            const modalMessage = document.getElementById('modalMessage');
+            const modalTitle = document.getElementById('modalTitle');
+            const modalIcon = document.getElementById('modalIcon');
+            const modalConfirmBtn = document.getElementById('modalConfirmBtn');
+            const modalCloseBtn = document.getElementById('modalCloseBtn');
+
+            modalMessage.textContent = message;
+            
+            // Reset all buttons and styles
+            modalConfirmBtn.classList.add('hidden');
+            modalCloseBtn.textContent = 'Close';
+            modalCloseBtn.classList.remove('bg-gray-500', 'hover:bg-gray-600');
+            modalCloseBtn.classList.add('bg-blue-500', 'hover:bg-blue-600');
+            modalTitle.classList.remove('text-green-500', 'text-red-500', 'text-yellow-400');
+            modalIcon.classList.remove('text-green-500', 'text-red-500', 'text-yellow-400');
+            
+            if (isConfirm) {
+                modalTitle.textContent = 'Please Confirm';
+                modalTitle.classList.add('text-yellow-400');
+                modalIcon.innerHTML = `<path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z" />`;
+                modalIcon.classList.add('text-yellow-400');
+                
+                modalConfirmBtn.classList.remove('hidden');
+                modalCloseBtn.textContent = 'Cancel';
+                modalCloseBtn.classList.remove('bg-blue-500', 'hover:bg-blue-600');
+                modalCloseBtn.classList.add('bg-gray-500', 'hover:bg-gray-600'); // Cancel is gray
+                
+                // Store data on the button
+                modalConfirmBtn.dataset.action = data.action;
+                modalConfirmBtn.dataset.itemId = data.itemId;
+                modalConfirmBtn.dataset.itemType = data.itemType;
+
+            } else if (isError) {
+                modalTitle.textContent = 'Error';
+                modalTitle.classList.add('text-red-500');
+                modalIcon.innerHTML = `<path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z" />`;
+                modalIcon.classList.add('text-red-500');
+            } else {
+                modalTitle.textContent = 'Success';
+                modalTitle.classList.add('text-green-500');
+                modalIcon.innerHTML = `<path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />`;
+                modalIcon.classList.add('text-green-500');
+            }
+            modal.classList.remove('hidden');
+        }
+
+        /**
+         * Closes the message modal.
+         */
+        function closeModal() {
+            document.getElementById('messageModal').classList.add('hidden');
+            
+            // Reset confirm button
+            const modalConfirmBtn = document.getElementById('modalConfirmBtn');
+            const modalCloseBtn = document.getElementById('modalCloseBtn');
+            
+            modalConfirmBtn.classList.add('hidden');
+            modalCloseBtn.textContent = 'Close';
+            modalCloseBtn.classList.remove('bg-gray-500', 'hover:bg-gray-600');
+            modalCloseBtn.classList.add('bg-blue-500', 'hover:bg-blue-600');
+            
+            // Clear data
+            delete modalConfirmBtn.dataset.action;
+            delete modalConfirmBtn.dataset.itemId;
+            delete modalConfirmBtn.dataset.itemType;
+        }
+
+// --- Event Listeners ---
+        window.addEventListener('load', () => {
+            initApp(); 
+            renderSelectOptions(); // NEW: Populate all dropdowns on load
+
+            // --- Auth Navigation ---
+            document.getElementById('loginForm').addEventListener('submit', handleLogin);
+            document.querySelectorAll('.sign-out-btn').forEach(btn => {
+                btn.addEventListener('click', handleSignOut);
+            });
+
+            // --- Main App Navigation ---
+            document.querySelectorAll('.back-to-dashboard').forEach(btn => {
+                btn.addEventListener('click', () => showView('userDashboard'));
+            });
+            document.getElementById('goToReportBtn').addEventListener('click', () => showView('userReport'));
+            document.getElementById('goToMyItemsBtn').addEventListener('click', () => showView('userMyItems'));
+            document.getElementById('goToMyRequestsBtn').addEventListener('click', () => showView('userMyRequests')); 
+            document.getElementById('goToMyRecoveredBtn').addEventListener('click', () => showView('userMyRecovered'));
+            document.getElementById('adminBackToDashboardBtn').addEventListener('click', () => showView('admin'));
+
+
+            document.getElementById('matchResultBackBtn').addEventListener('click', () => {
+                showView(cameFromView); // Go back to where the user came from
+            });
+            
+            // NEW: Back button for Edit Item view
+            document.getElementById('editItemBackBtn').addEventListener('click', () => {
+                currentEditingItemId = null; // Clear editing state
+                showView('userMyItems'); // Go back to the list
+            });
+
+            // User Report tabs
+            document.getElementById('userTabLost').addEventListener('click', () => userReportTab('lost'));
+            document.getElementById('userTabFound').addEventListener('click', () => userReportTab('found'));
+
+            // Admin tabs
+            document.getElementById('adminTabReport').addEventListener('click', () => adminTab('report'));
+            document.getElementById('adminTabLost').addEventListener('click', () => adminTab('lost'));
+            document.getElementById('adminTabFound').addEventListener('click', () => adminTab('found'));
+            document.getElementById('adminTabRequests').addEventListener('click', () => adminTab('requests')); 
+            document.getElementById('adminTabRecovered').addEventListener('click', () => adminTab('recovered')); 
+            
+            // NEW: Admin filter/search inputs
+            document.querySelectorAll('.admin-filter-controls').forEach(form => {
+                const listType = form.dataset.listType;
+                form.addEventListener('input', () => applyAdminFilters(listType));
+                form.addEventListener('submit', (e) => e.preventDefault()); // Prevent form submission
+            });
+
+            // Form Submissions
+            document.getElementById('lostForm').addEventListener('submit', (e) => {
+                e.preventDefault();
+                handleReportSubmit('lost');
+            });
+            document.getElementById('foundForm').addEventListener('submit', (e) => {
+                e.preventDefault();
+                handleReportSubmit('found');
+            });
+            // NEW: Edit Form Submission
+            document.getElementById('editForm').addEventListener('submit', handleEditSubmit);
+
+            // Modals
+            document.getElementById('modalCloseBtn').addEventListener('click', closeModal);
+            document.getElementById('modalConfirmBtn').addEventListener('click', () => {
+                const btn = document.getElementById('modalConfirmBtn');
+                if (btn.dataset.action === 'deleteItem') {
+                    handleAdminDeleteItem(btn.dataset.itemId, btn.dataset.itemType);
+                }
+            });
+
+
+            // --- Dynamic Event Listeners (using event delegation) ---
+
+            // "Find Matches" & "Edit" buttons on "My Items" page
+            document.getElementById('myItemsList').addEventListener('click', (e) => {
+                // Find Matches
+                if (e.target.matches('.find-matches-btn')) {
+                    const itemId = e.target.dataset.itemId;
+                    const item = getLostItems().find(i => i.id === itemId);
+                    
+                    const kInput = document.getElementById(`k-count-${itemId}`);
+                    let k = parseInt(kInput.value, 10);
+                    
+                    if (isNaN(k) || k < 1) { k = 1; kInput.value = 1; }
+                    if (k > 10) { k = 10; kInput.value = 10; }
+
+                    if (item) {
+                        cameFromView = 'userMyItems'; // Set where we came from
+                        showUserMatchResults(item, k);
+                    }
+                }
+                
+                // NEW: Edit Item
+                if (e.target.matches('.edit-item-btn')) {
+                    const itemId = e.target.dataset.itemId;
+                    showEditItemView(itemId);
+                }
+            });
+
+            // "Request Contact" button on Match Results page
+            document.getElementById('matchResultContainer').addEventListener('click', (e) => {
+                if (e.target.matches('.request-contact-btn')) {
+                    e.target.disabled = true;
+                    e.target.innerHTML = 'Sending...';
+                    const foundItemId = e.target.dataset.foundItemId;
+                    handleContactRequest(foundItemId);
+                }
+            });
+
+            // "Approve/Deny" buttons on Admin Requests page
+            document.getElementById('adminRequestsList').addEventListener('click', (e) => {
+                if (e.target.matches('.approve-request-btn')) {
+                    e.target.disabled = true;
+                    const requestId = e.target.dataset.requestId;
+                    handleAdminRequestAction(requestId, 'approved');
+                }
+                if (e.target.matches('.deny-request-btn')) {
+                    e.target.disabled = true;
+                    const requestId = e.target.dataset.requestId;
+                    handleAdminRequestAction(requestId, 'denied');
+                }
+            });
+
+            // "Yes, I found it!" / "No, it wasn't a match" buttons on My Requests page
+            document.getElementById('myRequestsList').addEventListener('click', (e) => {
+                if (e.target.matches('.mark-found-btn')) {
+                    e.target.disabled = true;
+                    const requestId = e.target.dataset.requestId;
+                    const lostItemId = e.target.dataset.lostItemId;
+                    const foundItemId = e.target.dataset.foundItemId;
+                    handleMarkItemFound(lostItemId, requestId, foundItemId);
+                }
+                if (e.target.matches('.mark-not-found-btn')) {
+                    e.target.disabled = true;
+                    const requestId = e.target.dataset.requestId;
+                    handleMarkItemNotFound(requestId);
+                }
+            });
+            
+            // Admin delete button listeners
+            document.getElementById('adminLostList').addEventListener('click', handleAdminDeleteClick);
+            document.getElementById('adminFoundList').addEventListener('click', handleAdminDeleteClick);
+            document.getElementById('adminRecoveredList').addEventListener('click', handleAdminDeleteClick);
+        });
+
+    </script>
+
+    <style>
+        /* Set base font */
+        body {
+            font-family: 'Inter', sans-serif;
+        }
+        /* Custom scrollbar */
+        ::-webkit-scrollbar { width: 8px; }
+        ::-webkit-scrollbar-track { background: #1f2937; }
+        ::-webkit-scrollbar-thumb { background: #4b5563; border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: #6b7280; }
+        /* Make modal text selectable */
+        #modalMessage {
+            white-space: pre-wrap; /* Allows line breaks */
+            user-select: text; /* Makes text selectable */
+        }
+        /* Fix for number input spin buttons in dark mode */
+        input[type=number] {
+            -moz-appearance: textfield;
+            appearance: textfield;
+        }
+        input[type=number]::-webkit-inner-spin-button, 
+        input[type=number]::-webkit-outer-spin-button { 
+            -webkit-appearance: none; 
+            margin: 0; 
+        }
+        /* Ensure selects look good in dark mode */
+        select {
+            background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 20 20'%3e%3cpath stroke='%239ca3af' stroke-linecap='round' stroke-linejoin='round' stroke-width='1.5' d='M6 8l4 4 4-4'/%3e%3c/svg%3e");
+            background-position: right 0.5rem center;
+            background-repeat: no-repeat;
+            background-size: 1.5em 1.5em;
+            padding-right: 2.5rem;
+            -webkit-appearance: none;
+            -moz-appearance: none;
+            appearance: none;
+        }
+    </style>
+</head>
+<body class="bg-gray-900 text-white min-h-screen antialiased">
+
+    <!-- Main Loader -->
+    <div id="mainLoader" class="view fixed inset-0 bg-gray-900 bg-opacity-90 flex flex-col justify-center items-center z-50">
+        <div class="animate-spin h-12 w-12 border-t-4 border-b-4 border-blue-400 rounded-full"></div>
+        <p class="mt-4 text-lg text-white">Loading Local App...</p>
+    </div>
+
+    <!-- Container for all views -->
+    <div class="container mx-auto p-4 md:p-8 max-w-5xl">
+
+        <!-- ===== Login View ===== -->
+        <div id="loginView" class="view hidden min-h-[80vh] flex flex-col justify-center items-center">
+            <div class="w-full max-w-md">
+                <form id="loginForm" class="bg-gray-800 p-8 rounded-lg shadow-xl">
+                    <svg class="w-16 h-16 mx-auto text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0zM10 10l2 2m0 0l2-2m-2 2v4"></path></svg>
+                    <h1 class="text-3xl font-bold text-white text-center mt-4 mb-6">Lost & Found Portal</h1>
+                    
+                    <div class="mb-4">
+                        <label for="loginUsername" class="block text-sm font-medium text-gray-300 mb-1">Username</label>
+                        <input type="text" id="loginUsername" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" placeholder="Enter username" required>
+                    </div>
+                    <div class="mb-6">
+                        <label for="loginPassword" class="block text-sm font-medium text-gray-300 mb-1">Password</label>
+                        <input type="password" id="loginPassword" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" placeholder="Enter password" required>
+                    </div>
+                    
+                    <p id="loginError" class="text-red-400 text-sm mb-4 hidden"></p>
+                    
+                    <button type="submit" class="w-full bg-blue-500 hover:bg-blue-600 text-white font-bold py-3 px-4 rounded-lg shadow-lg transition duration-200">Login</button>
+                    
+                </form>
+            </div>
+        </div>
+
+        <!-- ===== User Dashboard View ===== -->
+        <div id="userDashboardView" class="view hidden">
+            <header class="flex items-center justify-between mb-6">
+                <h1 class="text-3xl font-bold text-white">User Dashboard</h1>
+                <button class="sign-out-btn text-sm text-red-400 hover:text-red-300">Sign Out &rarr;</button>
+            </header>
+
+            <!-- User Stats -->
+            <div class="mb-6 grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div class="bg-gray-800 p-4 rounded-lg shadow-lg">
+                    <p class="text-sm text-gray-400">Active Lost Items</p>
+                    <p id="userStatActive" class="text-2xl font-bold text-white">-</p>
+                </div>
+                <div class="bg-gray-800 p-4 rounded-lg shadow-lg">
+                    <p class="text-sm text-gray-400">Pending Requests</p>
+                    <p id="userStatPending" class="text-2xl font-bold text-white">-</p>
+                </div>
+                <div class="bg-green-800 p-4 rounded-lg shadow-lg">
+                    <p class="text-sm text-green-200">Recovered Items</p>
+                    <p id="userStatRecovered" class="text-2xl font-bold text-white">-</p>
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <!-- Report New Item Card -->
+                <button id="goToReportBtn" class="bg-blue-500 hover:bg-blue-600 text-white p-8 rounded-lg shadow-xl text-left transition duration-200 transform hover:scale-105">
+                    <h2 class="text-2xl font-bold mb-2">Report a New Item</h2>
+                    <p class="text-blue-100">Submit a report for a new item you have either lost or found.</p>
+                </button>
+                <!-- View My Items Card -->
+                <button id="goToMyItemsBtn" class="bg-yellow-500 hover:bg-yellow-600 text-white p-8 rounded-lg shadow-xl text-left transition duration-200 transform hover:scale-105">
+                    <h2 class="text-2xl font-bold mb-2">View My Lost Items</h2>
+                    <p class="text-yellow-100">See a list of items you reported as lost and check for matches.</p>
+                </button>
+                <!-- My Contact Requests Card -->
+                <button id="goToMyRequestsBtn" class="bg-indigo-500 hover:bg-indigo-600 text-white p-8 rounded-lg shadow-xl text-left transition duration-200 transform hover:scale-105">
+                    <h2 class="text-2xl font-bold mb-2">My Contact Requests</h2>
+                    <p class="text-indigo-100">Check the status of your contact requests for found items.</p>
+                </button>
+                <!-- My Recovered Items Card -->
+                <button id="goToMyRecoveredBtn" class="bg-green-500 hover:bg-green-600 text-white p-8 rounded-lg shadow-xl text-left transition duration-200 transform hover:scale-105">
+                    <h2 class="text-2xl font-bold mb-2">My Recovered Items</h2>
+                    <p class="text-green-100">View a history of items you have successfully recovered.</p>
+                </button>
+            </div>
+        </div>
+
+
+        <!-- ===== User Report View ===== -->
+        <div id="userReportView" class="view hidden">
+            <header class="flex items-center justify-between mb-6">
+                <h1 class="text-3xl font-bold text-white">Report an Item</h1>
+                <button class="back-to-dashboard text-sm text-blue-400 hover:text-blue-300">&larr; Back to Dashboard</button>
+            </header>
+
+            <!-- User Tabs -->
+            <div class="flex mb-4 border-b border-gray-700">
+                <button id="userTabLost" class="py-2 px-6 font-semibold bg-blue-600 rounded-t-lg focus:outline-none">Report Lost Item</button>
+                <button id="userTabFound" class="py-2 px-6 font-semibold bg-gray-700 text-gray-300 hover:bg-gray-600 rounded-t-lg focus:outline-none">Report Found Item</button>
+            </div>
+
+            <!-- Lost Item Form -->
+            <div id="lostFormContainer">
+                <form id="lostForm" class="bg-gray-800 p-6 rounded-lg shadow-xl">
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                        <div class="md:col-span-2">
+                            <label for="lostName" class="block text-sm font-medium text-gray-300 mb-1">Object Name</label>
+                            <input type="text" name="name" id="lostName" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" placeholder="e.g., Black Wallet">
+                        </div>
+                        <div class="md:col-span-2">
+                            <label for="lostDesc" class="block text-sm font-medium text-gray-300 mb-1">Description</label>
+                            <textarea name="description" id="lostDesc" rows="4" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" placeholder="e.g., Black leather wallet, contains driver's license..."></textarea>
+                        </div>
+                        <div>
+                            <label for="lostLocation" class="block text-sm font-medium text-gray-300 mb-1">Last Known Location</label>
+                            <select name="location" id="lostLocation" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" required>
+                                <!-- Options rendered by JS -->
+                            </select>
+                        </div>
+                        <div>
+                            <label for="lostPhone" class="block text-sm font-medium text-gray-300 mb-1">Your Contact Phone</label>
+                            <input type="tel" name="phone" id="lostPhone" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" placeholder="e.g., 555-123-4567">
+                        </div>
+                        <div class="md:col-span-2">
+                            <label for="lostCategory" class="block text-sm font-medium text-gray-300 mb-1">Category</label>
+                            <select name="category" id="lostCategory" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" required>
+                                <!-- Options rendered by JS -->
+                            </select>
+                        </div>
+                    </div>
+                    <button id="lostSubmitBtn" type="submit" class="w-full md:w-auto mt-6 bg-blue-500 hover:bg-blue-600 text-white font-bold py-3 px-8 rounded-lg shadow-lg transition duration-200">
+                        Submit Lost Report & Find Matches
+                    </button>
+                </form>
+            </div>
+
+            <!-- Found Item Form -->
+            <div id="foundFormContainer" class="hidden">
+                <form id="foundForm" class="bg-gray-800 p-6 rounded-lg shadow-xl">
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                         <div class="md:col-span-2">
+                            <label for="foundName" class="block text-sm font-medium text-gray-300 mb-1">Object Name</label>
+                            <input type="text" name="name" id="foundName" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" placeholder="e.g., Red Umbrella">
+                        </div>
+                        <div class="md:col-span-2">
+                            <label for="foundDesc" class="block text-sm font-medium text-gray-300 mb-1">Description</label>
+                            <textarea name="description" id="foundDesc" rows="4" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" placeholder="e.g., Red umbrella with a wooden handle..."></textarea>
+                        </div>
+                        <div>
+                            <label for="foundLocation" class="block text-sm font-medium text-gray-300 mb-1">Location Found</label>
+                            <select name="location" id="foundLocation" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" required>
+                                <!-- Options rendered by JS -->
+                            </select>
+                        </div>
+                        <div>
+                            <label for="foundPhone" class="block text-sm font-medium text-gray-300 mb-1">Your Contact Phone</label>
+                            <input type="tel" name="phone" id="foundPhone" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" placeholder="Admin will use this to approve requests">
+                        </div>
+                        <div class="md:col-span-2">
+                            <label for="foundCategory" class="block text-sm font-medium text-gray-300 mb-1">Category</label>
+                            <select name="category" id="foundCategory" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" required>
+                                <!-- Options rendered by JS -->
+                            </select>
+                        </div>
+                    </div>
+                    <button id="foundSubmitBtn" type="submit" class="w-full md:w-auto mt-6 bg-green-500 hover:bg-green-600 text-white font-bold py-3 px-8 rounded-lg shadow-lg transition duration-200">
+                        Submit Found Report
+                    </button>
+                </form>
+            </div>
+        </div>
+
+        <!-- ===== User My Items View ===== -->
+        <div id="userMyItemsView" class="view hidden">
+            <header class="flex items-center justify-between mb-6">
+                <h1 class="text-3xl font-bold text-white">My Reported Lost Items</h1>
+                <button class="back-to-dashboard text-sm text-blue-400 hover:text-blue-300">&larr; Back to Dashboard</button>
+            </header>
+            <div id="myItemsList" class="max-h-[70vh] overflow-y-auto pr-2">
+                <!-- Content rendered by renderMyItemsList() -->
+            </div>
+        </div>
+        
+        <!-- ===== User My Recovered Items View ===== -->
+        <div id="userMyRecoveredView" class="view hidden">
+            <header class="flex items-center justify-between mb-6">
+                <h1 class="text-3xl font-bold text-white">My Recovered Items</h1>
+                <button class="back-to-dashboard text-sm text-blue-400 hover:text-blue-300">&larr; Back to Dashboard</button>
+            </header>
+            <div id="myRecoveredList" class="max-h-[70vh] overflow-y-auto pr-2">
+                <!-- Content rendered by renderMyRecoveredList() -->
+            </div>
+        </div>
+
+        <!-- ===== User My Contact Requests View ===== -->
+        <div id="userMyRequestsView" class="view hidden">
+            <header class="flex items-center justify-between mb-6">
+                <h1 class="text-3xl font-bold text-white">My Contact Requests</h1>
+                <button class="back-to-dashboard text-sm text-blue-400 hover:text-blue-300">&larr; Back to Dashboard</button>
+            </header>
+            <div id="myRequestsList" class="max-h-[70vh] overflow-y-auto pr-2">
+                <!-- Content rendered by renderMyRequestsList() -->
+            </div>
+        </div>
+
+      
+        <div id="editItemView" class="view hidden">
+            <header class="flex items-center justify-between mb-6">
+                <h1 class="text-3xl font-bold text-white">Edit Lost Item</h1>
+                <button id="editItemBackBtn" class="text-sm text-blue-400 hover:text-blue-300">&larr; Back to My Items</button>
+            </header>
+            
+            <form id="editForm" class="bg-gray-800 p-6 rounded-lg shadow-xl">
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <div class="md:col-span-2">
+                        <label for="editName" class="block text-sm font-medium text-gray-300 mb-1">Object Name</label>
+                        <input type="text" name="name" id="editName" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500">
+                    </div>
+                    <div class="md:col-span-2">
+                        <label for="editDesc" class="block text-sm font-medium text-gray-300 mb-1">Description</label>
+                        <textarea name="description" id="editDesc" rows="4" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500"></textarea>
+                    </div>
+                    <div>
+                        <label for="editLocation" class="block text-sm font-medium text-gray-300 mb-1">Last Known Location</label>
+                        <select name="location" id="editLocation" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" required>
+                            <!-- Options rendered by JS -->
+                        </select>
+                    </div>
+                    <div>
+                        <label for="editPhone" class="block text-sm font-medium text-gray-300 mb-1">Your Contact Phone</label>
+                        <input type="tel" name="phone" id="editPhone" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500">
+                    </div>
+                    <div class="md:col-span-2">
+                        <label for="editCategory" class="block text-sm font-medium text-gray-300 mb-1">Category</label>
+                        <select name="category" id="editCategory" class="w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" required>
+                            <!-- Options rendered by JS -->
+                        </select>
+                    </div>
+                </div>
+                <button id="editSubmitBtn" type="submit" class="w-full md:w-auto mt-6 bg-green-500 hover:bg-green-600 text-white font-bold py-3 px-8 rounded-lg shadow-lg transition duration-200">
+                    Save Changes
+                </button>
+            </form>
+        </div>
+
+
+        <!-- ===== Admin View ===== -->
+        <div id="adminView" class="view hidden">
+            <header class="flex items-center justify-between mb-6">
+                <h1 class="text-3xl font-bold text-white">Admin Dashboard</h1>
+                <div>
+                    <button id="adminBackToDashboardBtn" class="text-sm text-blue-400 hover:text-blue-300 mr-4 hidden">&larr; Back to Dashboard</button>
+
+                    <button class="sign-out-btn text-sm text-red-400 hover:text-red-300">Sign Out &rarr;</button>
+                </div>
+            </header>
+            
+            <!-- Admin Stats -->
+            <div class="mb-6 grid grid-cols-1 md:grid-cols-4 gap-4">
+                <div class="bg-gray-800 p-4 rounded-lg shadow-lg">
+                    <p class="text-sm text-gray-400">Active Lost Items</p>
+                    <p id="adminStatLost" class="text-2xl font-bold text-white">-</p>
+                </div>
+                <div class="bg-gray-800 p-4 rounded-lg shadow-lg">
+                    <p class="text-sm text-gray-400">Total Found Items</p>
+                    <p id="adminStatFound" class="text-2xl font-bold text-white">-</p>
+                </div>
+                <div class="bg-gray-800 p-4 rounded-lg shadow-lg">
+                    <p class="text-sm text-gray-400">Pending Requests</p>
+                    <p id="adminStatPending" class="text-2xl font-bold text-white">-</p>
+                </div>
+                <!-- NEW: Recovered Stat -->
+                <div class="bg-green-800 p-4 rounded-lg shadow-lg">
+                    <p class="text-sm text-green-200">Recovered Items</p>
+                    <p id="adminStatRecovered" class="text-2xl font-bold text-white">-</p>
+                </div>
+            </div>
+
+
+            <!-- Admin Tabs -->
+            <div class="flex flex-wrap mb-4 border-b border-gray-700">
+                <button id="adminTabReport" class="py-2 px-6 font-semibold bg-blue-600 rounded-t-lg focus:outline-none">Match Report</button>
+                <button id="adminTabLost" class="py-2 px-6 font-semibold bg-gray-700 text-gray-300 hover:bg-gray-600 rounded-t-lg focus:outline-none">View Lost Items</button>
+                <button id="adminTabFound" class="py-2 px-6 font-semibold bg-gray-700 text-gray-300 hover:bg-gray-600 rounded-t-lg focus:outline-none">View Found Items</button>
+                <button id="adminTabRequests" class="py-2 px-6 font-semibold bg-gray-700 text-gray-300 hover:bg-gray-600 rounded-t-lg focus:outline-none">Contact Requests</button>
+                <!-- NEW: Recovered Tab -->
+                <button id="adminTabRecovered" class="py-2 px-6 font-semibold bg-gray-700 text-gray-300 hover:bg-gray-600 rounded-t-lg focus:outline-none">Recovered Items</button>
+            </div>
+
+            <!-- Admin Content -->
+            <div class="bg-gray-800 p-4 md:p-6 rounded-b-lg rounded-r-lg shadow-xl min-h-[50vh]">
+                <!-- Match Report -->
+                <div id="adminReport" class="max-h-[70vh] overflow-y-auto pr-2">
+                    <!-- Content rendered by renderAdminMatchReport() -->
+                </div>
+                <!-- Lost Items List -->
+                <div id="adminLostListContainer" class="hidden">
+                    <form id="adminLostFilters" class="admin-filter-controls mb-4 p-4 bg-gray-900 rounded-lg grid grid-cols-1 md:grid-cols-3 gap-4" data-list-type="lost">
+                        <input type="text" class="admin-search-input md:col-span-3 w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" placeholder="Search by name or description...">
+                        <select class="admin-cat-filter w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500"></select>
+                        <select class="admin-loc-filter w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500"></select>
+                    </form>
+                    <div id="adminLostList" class="max-h-[70vh] overflow-y-auto pr-2">
+                        <!-- Content rendered by renderItemList() -->
+                    </div>
+                </div>
+                <!-- Found Items List -->
+                <div id="adminFoundListContainer" class="hidden">
+                    <form id="adminFoundFilters" class="admin-filter-controls mb-4 p-4 bg-gray-900 rounded-lg grid grid-cols-1 md:grid-cols-3 gap-4" data-list-type="found">
+                        <input type="text" class="admin-search-input md:col-span-3 w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" placeholder="Search by name or description...">
+                        <select class="admin-cat-filter w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500"></select>
+                        <select class="admin-loc-filter w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500"></select>
+                    </form>
+                    <div id="adminFoundList" class="max-h-[70vh] overflow-y-auto pr-2">
+                        <!-- Content rendered by renderItemList() -->
+                    </div>
+                </div>
+                <!-- Contact Requests List -->
+                <div id="adminRequestsList" class="hidden max-h-[70vh] overflow-y-auto pr-2">
+                    <!-- Content rendered by renderAdminRequestsList() -->
+                </div>
+                <!-- Recovered Items List -->
+                <div id="adminRecoveredListContainer" class="hidden">
+                    <form id="adminRecoveredFilters" class="admin-filter-controls mb-4 p-4 bg-gray-900 rounded-lg grid grid-cols-1 md:grid-cols-3 gap-4" data-list-type="recovered">
+                        <input type="text" class="admin-search-input md:col-span-3 w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500" placeholder="Search by name or description...">
+                        <select class="admin-cat-filter w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500"></select>
+                        <select class="admin-loc-filter w-full bg-gray-700 text-white rounded-md border-gray-600 focus:border-blue-500 focus:ring-blue-500"></select>
+                    </form>
+                    <div id="adminRecoveredList" class="max-h-[70vh] overflow-y-auto pr-2">
+                        <!-- Content rendered by renderItemList() -->
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ===== Match Result View (for User) ===== -->
+        <div id="matchResultView" class="view hidden">
+            <header class="flex items-center justify-between mb-6">
+                <h1 class="text-3xl font-bold text-white">Match Results</h1>
+                <button id="matchResultBackBtn" class="bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-4 rounded-lg transition duration-200">
+                    &larr; Back
+                </button>
+            </header>
+            
+            <div id="matchResultContainer" class="max-h-[80vh] overflow-y-auto pr-2">
+                <!-- Content rendered by showUserMatchResults() -->
+            </div>
+        </div>
+
+    </div>
+
+    <!-- Message Modal -->
+    <div id="messageModal" class="hidden fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center z-50 p-4">
+        <div class="bg-gray-800 rounded-lg shadow-2xl p-6 w-full max-w-sm mx-auto border border-gray-700">
+            <div class="flex items-start">
+                <div id="modalIconContainer" class="mr-3 flex-shrink-0">
+                    <svg id="modalIcon" class="w-8 h-8 text-green-500" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                        <!-- Icon path set by JS -->
+                    </svg>
+                </div>
+                <div>
+                    <h3 id="modalTitle" class="text-xl font-bold text-white">Success</h3>
+                    <p id="modalMessage" class="text-gray-300 mt-2 whitespace-pre-wrap user-select-text">Your item has been reported.</p>
+                </div>
+            </div>
+            <div class="mt-6 flex flex-col space-y-2">
+                <button id="modalConfirmBtn" class="hidden w-full bg-red-600 hover:bg-red-700 text-white font-bold py-2 px-4 rounded-lg focus:outline-none transition duration-200">
+                    Confirm Delete
+                </button>
+                <button id="modalCloseBtn" class="w-full bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-4 rounded-lg focus:outline-none transition duration-200">
+                    Close
+                </button>
+            </div>
+        </div>
+    </div>
+    
+</body>
+</html>
+
